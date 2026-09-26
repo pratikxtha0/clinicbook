@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -109,4 +110,44 @@ app.listen(Number(PORT), '0.0.0.0', () => {
 app.get('/api/doctors', async (req, res) => {
   const [rows] = await db.query('SELECT * FROM doctors');
   res.json(rows);
+});
+app.post('/api/send-verification-email', async (req, res) => 
+{
+  const { email, code, fullName } = req.body || {};
+  const resendApiKey = process.env.RESEND_API_KEY;
+
+  console.log('Sending email to:', email);
+  console.log('API Key detected:', Boolean(resendApiKey));
+
+  if (!resendApiKey) {
+    return res.status(400).json({ error: 'RESEND_API_KEY is missing from .env' });
+  }
+
+  try {
+    const response = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${resendApiKey}`,
+      },
+      body: JSON.stringify({
+        from: 'onboarding@resend.dev',
+        to: [email],
+        subject: `Your Verification Code: ${code}`,
+        html: `<p>Hello ${fullName || 'User'},</p><p>Your code is: <strong>${code}</strong></p>`,
+      }),
+    });
+
+    const data = await response.json();
+    console.log('Resend Response:', data);
+
+    if (!response.ok) {
+      return res.status(response.status).json({ error: data.message });
+    }
+
+    return res.json({ success: true, id: data.id });
+  } catch (err: any) {
+    console.error('Fetch error:', err);
+    return res.status(500).json({ error: err.message });
+  }
 });
