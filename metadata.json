@@ -1,0 +1,6 @@
+{
+  "name": "ClinicBook",
+  "description": "A centralized appointment scheduling system for a local healthcare clinic in Nepal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
