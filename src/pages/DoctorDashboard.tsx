@@ -31,9 +31,10 @@ import {
   Mail
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { Appointment, AppointmentStatus, CancellationEmailReceipt } from '../types';
+import { Appointment, AppointmentStatus, CancellationEmailReceipt, Doctor } from '../types';
 import { 
   getAppointmentsByDoctor, 
+  getDoctors,
   updateAppointmentStatus, 
   cancelAppointment 
 } from '../services/appointmentService';
@@ -47,7 +48,8 @@ export const DoctorDashboard: React.FC = () => {
   const { profile } = useAuth();
 
   const [appointments, setAppointments] = useState<Appointment[]>([]);
-  const [selectedDateFilter, setSelectedDateFilter] = useState<string>(getTodayDateString(0));
+  const [doctorProfile, setDoctorProfile] = useState<Doctor | null>(null);
+  const [selectedDateFilter, setSelectedDateFilter] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [selectedAppointmentForNotes, setSelectedAppointmentForNotes] = useState<Appointment | null>(null);
@@ -78,8 +80,24 @@ export const DoctorDashboard: React.FC = () => {
     setIsLoading(true);
     try {
       const doctorId = profile?.id || 'doc-001';
-      const data = await getAppointmentsByDoctor(doctorId);
+      const [data, allDocs] = await Promise.all([
+        getAppointmentsByDoctor(doctorId, profile?.email),
+        getDoctors(),
+      ]);
       setAppointments(data);
+
+      const cleanEmail = (profile?.email || '').trim().toLowerCase();
+      const matchedDoc = allDocs.find(
+        (d) =>
+          d.id === doctorId ||
+          d.profile_id === doctorId ||
+          d.profile?.id === doctorId ||
+          (cleanEmail && d.profile?.email?.trim().toLowerCase() === cleanEmail) ||
+          (doctorId.includes('001') && d.id === 'doc-001')
+      );
+      if (matchedDoc) {
+        setDoctorProfile(matchedDoc);
+      }
     } catch (err) {
       console.error('Failed to load doctor appointments:', err);
     } finally {
@@ -212,10 +230,10 @@ export const DoctorDashboard: React.FC = () => {
               <span>Doctor OPD Portal &bull; Medical Access Clear</span>
             </div>
             <h1 className="text-2xl font-bold text-slate-900">
-              {profile?.full_name || 'Dr. Medical Consultant'}
+              {doctorProfile?.profile?.full_name || profile?.full_name || 'Dr. Medical Consultant'}
             </h1>
             <p className="text-xs text-slate-500">
-              Department of Cardiology &bull; Kathmandu Polyclinic OPD 101
+              Department of {doctorProfile?.specialization || 'Outpatient Care'} &bull; {doctorProfile?.opd_room || 'Kathmandu Polyclinic OPD'}
             </p>
           </div>
         </div>
@@ -282,10 +300,10 @@ export const DoctorDashboard: React.FC = () => {
                 onChange={(e) => setSelectedDateFilter(e.target.value)}
                 className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold bg-white focus:ring-2 focus:ring-teal-500"
               >
+                <option value="">All Dates</option>
                 <option value={getTodayDateString(0)}>Today ({getTodayDateString(0)})</option>
                 <option value={getTodayDateString(1)}>Tomorrow ({getTodayDateString(1)})</option>
                 <option value={getTodayDateString(2)}>In 2 Days ({getTodayDateString(2)})</option>
-                <option value="">All Dates</option>
               </select>
             </div>
 

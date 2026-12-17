@@ -7,153 +7,139 @@
  * 1. Double-Booking Prevention: Before booking, we query all existing appointments
  *    matching (doctor_id, appointment_date, slot_time). If an active appointment already
  *    exists for that slot, the system rejects it and keeps the slot locked!
- * 2. Persistence: Stores and synchronizes records in localStorage (and Supabase PostgreSQL if enabled).
+ * 2. Persistence: Stores and synchronizes records in localStorage and MySQL database.
  */
 
 import { Appointment, Doctor, AppointmentStatus, UserProfile, UserRole, CancellationEmailReceipt } from '../types';
-import { INITIAL_DOCTORS, INITIAL_APPOINTMENTS, CLINIC_TIME_SLOTS } from '../data/mockData';
-import { supabase, isSupabaseConfigured } from './supabaseClient';
+import { INITIAL_DOCTORS, INITIAL_APPOINTMENTS } from '../data/mockData';
 import { checkCancellationEligibility } from '../utils/cancellationPolicy';
-import { notifyAppointmentCancelled } from './notificationService';
+import {
+  notifyAppointmentBooked,
+  notifyAppointmentCancelled,
+  notifyAppointmentCompleted,
+} from './notificationService';
 
 const LOCAL_STORAGE_APPOINTMENTS_KEY = 'clinicbook_appointments_v1';
 const LOCAL_STORAGE_DOCTORS_KEY = 'clinicbook_doctors_v1';
 
+function normalizeEmail(email?: string | null): string {
+  return (email || '').trim().toLowerCase();
+}
+
+function getCachedDoctors(): Doctor[] {
+  try {
+    const saved = localStorage.getItem(LOCAL_STORAGE_DOCTORS_KEY);
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed;
+      }
+    }
+  } catch {
+    // fallback
+  }
+  return INITIAL_DOCTORS;
+}
+
+function enrichAppointmentDoctor(apt: Appointment, doctors: Doctor[]): Appointment {
+  const matchedDoc = doctors.find(
+    (d) =>
+      d.id === apt.doctor_id ||
+      d.profile_id === apt.doctor_id ||
+      (apt.doctor?.profile?.email &&
+        d.profile?.email &&
+        normalizeEmail(d.profile.email) === normalizeEmail(apt.doctor.profile.email))
+  );
+
+  if (!matchedDoc) {
+    return apt;
+  }
+
+  return {
+    ...apt,
+    doctor: {
+      ...matchedDoc,
+      ...apt.doctor,
+      id: matchedDoc.id,
+      profile_id: apt.doctor?.profile_id || matchedDoc.profile_id || matchedDoc.profile?.id || matchedDoc.id,
+      profile: {
+        ...matchedDoc.profile,
+        ...apt.doctor?.profile,
+        id:
+          apt.doctor?.profile?.id ||
+          apt.doctor?.profile_id ||
+          matchedDoc.profile?.id ||
+          matchedDoc.profile_id ||
+          matchedDoc.id,
+        full_name: apt.doctor?.profile?.full_name || matchedDoc.profile?.full_name || 'Dr. Specialist',
+        email: apt.doctor?.profile?.email || matchedDoc.profile?.email || 'doctor@clinicbook.np',
+        role: 'doctor',
+        phone: apt.doctor?.profile?.phone || matchedDoc.profile?.phone || '',
+      },
+    },
+  };
+}
+
 /**
  * Get all active clinic doctors.
- * Automatically synchronizes doctors from Supabase 'doctors' table,
+ * Automatically synchronizes doctors from MySQL 'doctors' table,
  * 'profiles' table (for any registered users with role='doctor'),
  * and Nepal clinic seed data.
  */
 export async function getDoctors(): Promise<Doctor[]> {
   // 1. Check local MySQL / Express backend API first
+  let apiDoctors: Doctor[] = [];
   try {
     const res = await fetch('/api/doctors');
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data) && data.length > 0) {
-        return data as Doctor[];
+        apiDoctors = data as Doctor[];
       }
     }
   } catch (_e) {
-    // Backend API not reachable, proceed to Supabase or local storage
+    // Backend API not reachable
   }
 
-  let doctorsList: Doctor[] = [];
-
-  if (isSupabaseConfigured && supabase) {
-    try {
-      const { data: dbDoctors, error: docError } = await supabase
-        .from('doctors')
-        .select(`
-          id,
-          profile_id,
-          specialization,
-          experience,
-          consultation_fee,
-          bio,
-          available_days,
-          opd_room,
-          profile:profiles (
-            id,
-            full_name,
-            email,
-            role,
-            phone
-          )
-        `);
-
-      const { data: doctorProfiles } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('role', 'doctor');
-
-      if (!docError && dbDoctors) {
-        doctorsList = dbDoctors.map((doc: any) => {
-          let profile = doc.profile;
-          if (!profile && doctorProfiles) {
-            profile = doctorProfiles.find((p: any) => p.id === doc.id || p.id === doc.profile_id);
-          }
-          if (!profile) {
-            const seed = INITIAL_DOCTORS.find((s) => s.id === doc.id);
-            if (seed) profile = seed.profile;
-          }
-
-          return {
-            id: doc.id,
-            profile_id: doc.profile_id || profile?.id || doc.id,
-            specialization: doc.specialization || 'General Physician',
-            experience: doc.experience ?? 5,
-            consultation_fee: doc.consultation_fee ?? 600,
-            bio: doc.bio || 'Consultant Doctor at ClinicBook Nepal',
-            available_days: doc.available_days || ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'],
-            opd_room: doc.opd_room || 'OPD Room 101',
-            profile: profile || {
-              id: doc.id,
-              full_name: 'Dr. Specialist',
-              email: 'doctor@clinicbook.np',
-              role: 'doctor' as const,
-              phone: '',
-            },
-          };
-        });
-      }
-
-      if (doctorProfiles && doctorProfiles.length > 0) {
-        for (const docProf of doctorProfiles) {
-          const alreadyInList = doctorsList.some(
-            (d) => d.id === docProf.id || d.profile_id === docProf.id || d.profile?.id === docProf.id
-          );
-
-          if (!alreadyInList) {
-            const newDoc: Doctor = {
-              id: docProf.id,
-              profile_id: docProf.id,
-              profile: docProf,
-              specialization: 'General Physician',
-              experience: 5,
-              consultation_fee: 600,
-              bio: `Consultant Physician (${docProf.full_name}) at ClinicBook Nepal.`,
-              available_days: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'],
-              opd_room: 'OPD Room 106',
-            };
-            doctorsList.push(newDoc);
-          }
-        }
-      }
-
-      if (doctorsList.length > 0) {
-        localStorage.setItem(LOCAL_STORAGE_DOCTORS_KEY, JSON.stringify(doctorsList));
-        return doctorsList;
-      }
-    } catch (e) {
-      console.warn('Falling back to local doctors store:', e);
-    }
-  }
-
-  // Load from Local Storage with Seed fallback
+  // 2. Read locally registered doctors from Local Storage
   const saved = localStorage.getItem(LOCAL_STORAGE_DOCTORS_KEY);
+  let localDoctors: Doctor[] = [];
   if (saved) {
     try {
       const parsed = JSON.parse(saved);
       if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed;
+        localDoctors = parsed;
       }
-    } catch (e) {
+    } catch {
       // Fallback
     }
   }
 
-  // Initialize with seed
-  localStorage.setItem(LOCAL_STORAGE_DOCTORS_KEY, JSON.stringify(INITIAL_DOCTORS));
-  return INITIAL_DOCTORS;
+  // 3. Merge: Combine MySQL doctors with any local doctors (deduplicated by email/id)
+  const baseList = apiDoctors.length > 0 ? apiDoctors : (localDoctors.length > 0 ? localDoctors : INITIAL_DOCTORS);
+  const merged: Doctor[] = [...baseList];
+
+  for (const loc of localDoctors) {
+    const exists = merged.some(
+      (m) =>
+        m.id === loc.id ||
+        (m.profile?.email && loc.profile?.email && normalizeEmail(m.profile.email) === normalizeEmail(loc.profile.email))
+    );
+    if (!exists) {
+      merged.push(loc);
+    }
+  }
+
+  localStorage.setItem(LOCAL_STORAGE_DOCTORS_KEY, JSON.stringify(merged));
+  return merged;
 }
 
 /**
- * Register or update a doctor profile in Supabase & Local Storage
+ * Register or update a doctor profile in MySQL & Local Storage
  */
 export async function registerDoctorProfile(doctorData: {
   id: string;
+  profile_id?: string;
   fullName: string;
   email: string;
   phone?: string;
@@ -164,13 +150,14 @@ export async function registerDoctorProfile(doctorData: {
   availableDays?: string[];
   opdRoom?: string;
 }): Promise<{ success: boolean; doctor?: Doctor; error?: string }> {
-  const newDoctor: Doctor = {
+  const cleanEmail = normalizeEmail(doctorData.email);
+  let newDoctor: Doctor = {
     id: doctorData.id,
-    profile_id: doctorData.id,
+    profile_id: doctorData.profile_id || doctorData.id,
     profile: {
-      id: doctorData.id,
+      id: doctorData.profile_id || doctorData.id,
       full_name: doctorData.fullName,
-      email: doctorData.email,
+      email: cleanEmail,
       role: 'doctor',
       phone: doctorData.phone || '',
     },
@@ -182,31 +169,40 @@ export async function registerDoctorProfile(doctorData: {
     opd_room: doctorData.opdRoom || 'OPD Room 106',
   };
 
-  // 1. Sync to Supabase doctors table
-  if (isSupabaseConfigured && supabase) {
-    try {
-      const { error } = await supabase.from('doctors').upsert({
+  // 1. Sync to local MySQL / Express backend API
+  try {
+    const res = await fetch('/api/doctors', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
         id: doctorData.id,
-        profile_id: doctorData.id,
+        profile_id: doctorData.profile_id || doctorData.id,
+        fullName: doctorData.fullName,
+        email: cleanEmail,
+        phone: doctorData.phone,
         specialization: newDoctor.specialization,
         experience: newDoctor.experience,
-        consultation_fee: newDoctor.consultation_fee,
+        consultationFee: newDoctor.consultation_fee,
         bio: newDoctor.bio,
-        available_days: newDoctor.available_days,
-        opd_room: newDoctor.opd_room,
-      });
-
-      if (error) {
-        console.warn('Notice saving doctor to Supabase:', error.message);
+        opdRoom: newDoctor.opd_room,
+        availableDays: newDoctor.available_days,
+      }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.doctor) {
+        newDoctor = data.doctor;
       }
-    } catch (e) {
-      console.warn('Error saving doctor to Supabase:', e);
     }
+  } catch (err) {
+    console.warn('Notice saving doctor to /api/doctors:', err);
   }
 
-  // 2. Sync to local storage
+  // 2. Sync to local storage (deduplicate by id or email)
   const currentDoctors = await getDoctors();
-  const existingIdx = currentDoctors.findIndex((d) => d.id === doctorData.id);
+  const existingIdx = currentDoctors.findIndex(
+    (d) => d.id === newDoctor.id || (cleanEmail && normalizeEmail(d.profile?.email) === cleanEmail)
+  );
   let updatedDoctors: Doctor[];
   if (existingIdx >= 0) {
     updatedDoctors = [...currentDoctors];
@@ -220,78 +216,70 @@ export async function registerDoctorProfile(doctorData: {
 }
 
 /**
- * Get all appointments from store
- */
-/**
- * Get all appointments from store
+ * Get all appointments from MySQL/backend & localStorage fallback, merged and enriched with doctor data
  */
 export async function getAllAppointments(): Promise<Appointment[]> {
-  // 1. Try local MySQL backend API first
+  let localAppointments: Appointment[] = [];
+  const saved = localStorage.getItem(LOCAL_STORAGE_APPOINTMENTS_KEY);
+  if (saved) {
+    try {
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed)) {
+        localAppointments = parsed;
+      }
+    } catch {
+      // Fallback
+    }
+  }
+
+  let serverAppointments: Appointment[] | null = null;
   try {
     const res = await fetch('/api/appointments');
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data)) {
-        return data as Appointment[];
+        serverAppointments = data as Appointment[];
       }
     }
   } catch (_e) {
-    // Local API offline, continue to fallback
+    // Backend API not reachable, proceed to local storage fallback
   }
 
-  // 2. Supabase Cloud fallback (if configured)
-  if (isSupabaseConfigured && supabase) {
-    try {
-      const { data, error } = await supabase
-        .from('appointments')
-        .select(`
-          id,
-          patient_id,
-          doctor_id,
-          appointment_date,
-          slot_time,
-          status,
-          symptoms,
-          created_at,
-          patient:profiles!appointments_patient_id_fkey (
-            id, full_name, email, role, phone
-          ),
-          doctor:doctors!appointments_doctor_id_fkey (
-            id, specialization, consultation_fee,
-            profile:profiles ( full_name, email )
-          )
-        `);
+  const doctors = getCachedDoctors();
 
-      if (!error && data && data.length > 0) {
-        const doctors = await getDoctors();
-        const enriched = data.map((apt: any) => {
-          let doc = apt.doctor;
-          if (!doc || !doc.profile?.full_name) {
-            const matched = doctors.find((d) => d.id === apt.doctor_id);
-            if (matched) doc = matched;
-          }
-          return { ...apt, doctor: doc };
-        });
-        return enriched as Appointment[];
-      }
-    } catch (e) {
-      console.warn('Falling back to local appointments store:', e);
+  if (serverAppointments !== null) {
+    // Merge server + any locally booked appointments not yet present on server (e.g. from offline session)
+    const mergedMap = new Map<string, Appointment>();
+    for (const loc of localAppointments) {
+      mergedMap.set(loc.id, loc);
     }
-  }
-
-  // 3. LocalStorage fallback
-  const saved = localStorage.getItem(LOCAL_STORAGE_APPOINTMENTS_KEY);
-  if (saved) {
-    try {
-      return JSON.parse(saved);
-    } catch (e) {
-      // Fallback
+    for (const srv of serverAppointments) {
+      const prev = mergedMap.get(srv.id);
+      mergedMap.set(srv.id, {
+        ...prev,
+        ...srv,
+        doctor: srv.doctor?.profile?.full_name ? srv.doctor : prev?.doctor || srv.doctor,
+        patient: srv.patient?.full_name ? srv.patient : prev?.patient || srv.patient,
+      });
     }
+
+    const mergedList = Array.from(mergedMap.values())
+      .map((apt) => enrichAppointmentDoctor(apt, doctors))
+      .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
+
+    saveAppointmentsLocally(mergedList);
+    return mergedList;
   }
 
-  localStorage.setItem(LOCAL_STORAGE_APPOINTMENTS_KEY, JSON.stringify(INITIAL_APPOINTMENTS));
-  return INITIAL_APPOINTMENTS;
+  if (localAppointments.length > 0) {
+    return localAppointments.map((apt) => enrichAppointmentDoctor(apt, doctors));
+  }
+
+  const initialEnriched = INITIAL_APPOINTMENTS.map((apt) => enrichAppointmentDoctor(apt, doctors));
+  saveAppointmentsLocally(initialEnriched);
+  return initialEnriched;
 }
+
 /**
  * Save appointments array to local storage
  */
@@ -300,20 +288,41 @@ function saveAppointmentsLocally(appointments: Appointment[]) {
 }
 
 /**
- * Get appointments specifically for a logged-in Patient
+ * Get appointments specifically for a logged-in Patient (matches ID or email)
  */
-export async function getAppointmentsByPatient(patientId: string): Promise<Appointment[]> {
+export async function getAppointmentsByPatient(
+  patientId: string,
+  patientEmail?: string
+): Promise<Appointment[]> {
   const all = await getAllAppointments();
-  return all.filter((apt) => apt.patient_id === patientId || apt.patient?.id === patientId);
+  const cleanEmail = normalizeEmail(patientEmail);
+  return all.filter(
+    (apt) =>
+      apt.patient_id === patientId ||
+      apt.patient?.id === patientId ||
+      (cleanEmail !== '' && normalizeEmail(apt.patient?.email) === cleanEmail)
+  );
 }
 
 /**
  * Get appointments specifically for a logged-in Doctor
+ * Matches doctor_id, doctor.id, doctor.profile_id, doctor.profile.id, doctor email, and demo alias ('doc-001')
  */
-export async function getAppointmentsByDoctor(doctorId: string): Promise<Appointment[]> {
+export async function getAppointmentsByDoctor(
+  doctorId: string,
+  doctorEmail?: string
+): Promise<Appointment[]> {
   const all = await getAllAppointments();
+  const cleanEmail = normalizeEmail(doctorEmail);
+
   return all.filter(
-    (apt) => apt.doctor_id === doctorId || apt.doctor?.id === doctorId || doctorId.includes('001') && apt.doctor_id === 'doc-001'
+    (apt) =>
+      apt.doctor_id === doctorId ||
+      apt.doctor?.id === doctorId ||
+      apt.doctor?.profile_id === doctorId ||
+      apt.doctor?.profile?.id === doctorId ||
+      (cleanEmail !== '' && normalizeEmail(apt.doctor?.profile?.email) === cleanEmail) ||
+      (doctorId.includes('001') && apt.doctor_id === 'doc-001')
   );
 }
 
@@ -328,7 +337,7 @@ export async function getBookedSlotsForDoctor(
   const all = await getAllAppointments();
   const booked = all.filter(
     (apt) =>
-      apt.doctor_id === doctorId &&
+      (apt.doctor_id === doctorId || apt.doctor?.id === doctorId || apt.doctor?.profile_id === doctorId) &&
       apt.appointment_date === appointmentDate &&
       apt.status !== 'cancelled'
   );
@@ -338,7 +347,7 @@ export async function getBookedSlotsForDoctor(
 
 /**
  * Core Double-Booking Prevention: Book an Appointment
- * Validates that the requested slot is 100% free before confirming!
+ * Validates that the requested slot is 100% free before confirming and dispatches notifications!
  */
 export async function bookAppointment(params: {
   patient: UserProfile;
@@ -359,7 +368,7 @@ export async function bookAppointment(params: {
 
   const isSlotTaken = allAppointments.some(
     (apt) =>
-      apt.doctor_id === doctor.id &&
+      (apt.doctor_id === doctor.id || (doctor.profile_id && apt.doctor?.profile_id === doctor.profile_id)) &&
       apt.appointment_date === appointmentDate &&
       apt.slot_time === slotTime &&
       apt.status !== 'cancelled'
@@ -372,13 +381,24 @@ export async function bookAppointment(params: {
     };
   }
 
-  // 3. Create the new Appointment object
+  // 3. Create the new Appointment object (preserving profile_id for doctor linking)
+  const canonicalProfileId = doctor.profile_id || doctor.profile?.id || doctor.id;
   const newAppointment: Appointment = {
     id: 'apt-' + Date.now(),
     patient_id: patient.id,
     doctor_id: doctor.id,
     patient: patient,
-    doctor: doctor,
+    doctor: {
+      ...doctor,
+      profile_id: canonicalProfileId,
+      profile: {
+        id: canonicalProfileId,
+        full_name: doctor.profile?.full_name || 'Dr. Specialist',
+        email: doctor.profile?.email || 'doctor@clinicbook.np',
+        role: 'doctor',
+        phone: doctor.profile?.phone || '',
+      },
+    },
     appointment_date: appointmentDate,
     slot_time: slotTime,
     status: 'confirmed',
@@ -386,31 +406,66 @@ export async function bookAppointment(params: {
     created_at: new Date().toISOString(),
   };
 
-  // 4. Save to Supabase if configured
-  if (isSupabaseConfigured && supabase) {
-    try {
-      const { error } = await supabase.from('appointments').insert({
-        patient_id: patient.id,
+  let savedAppointment: Appointment = newAppointment;
+
+  // 4. Save to local MySQL / Express backend API
+  try {
+    const res = await fetch('/api/appointments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: newAppointment.id,
         doctor_id: doctor.id,
+        patient_id: patient.id,
         appointment_date: appointmentDate,
         slot_time: slotTime,
-        status: 'confirmed',
         symptoms: symptoms || '',
-      });
+        patient: {
+          id: patient.id,
+          full_name: patient.full_name,
+          email: patient.email,
+          phone: patient.phone || '',
+          role: 'patient',
+        },
+        doctor: newAppointment.doctor,
+      }),
+    });
 
-      if (error) {
-        console.warn('Supabase insert notice:', error.message);
-      }
-    } catch (err) {
-      console.warn('Supabase insertion error:', err);
+    if (res.status === 409) {
+      const conflictData = await res.json();
+      return {
+        success: false,
+        error: conflictData.error || 'This slot was just booked. Please select another time slot.',
+      };
     }
+
+    if (res.ok) {
+      const data = await res.json();
+      if (data.appointment) {
+        savedAppointment = {
+          ...newAppointment,
+          ...data.appointment,
+          doctor: data.appointment.doctor?.profile?.full_name ? data.appointment.doctor : newAppointment.doctor,
+          patient: data.appointment.patient?.full_name ? data.appointment.patient : newAppointment.patient,
+        };
+      }
+    }
+  } catch (err) {
+    console.warn('Notice saving appointment to /api/appointments:', err);
   }
 
   // 5. Update local state
-  const updatedList = [newAppointment, ...allAppointments];
+  const updatedList = [savedAppointment, ...allAppointments.filter((a) => a.id !== savedAppointment.id)];
   saveAppointmentsLocally(updatedList);
 
-  return { success: true, appointment: newAppointment };
+  // 6. Dispatch notifications to both Patient and Doctor (works for demo & newly registered users)
+  try {
+    await notifyAppointmentBooked(savedAppointment);
+  } catch (err) {
+    console.warn('Booking notification error:', err);
+  }
+
+  return { success: true, appointment: savedAppointment };
 }
 
 export interface UpdateStatusOptions {
@@ -490,21 +545,23 @@ export async function updateAppointmentStatus(
 
   saveAppointmentsLocally(updatedList);
 
-  // 3. Update Supabase if connected
-  if (isSupabaseConfigured && supabase) {
-    try {
-      await supabase
-        .from('appointments')
-        .update({
-          status: newStatus,
-        })
-        .eq('id', appointmentId);
-    } catch (e) {
-      // Ignored for local fallback
-    }
+  // 3. Update MySQL backend API
+  try {
+    await fetch(`/api/appointments/${appointmentId}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        status: newStatus,
+        reason: options?.reason,
+        cancelledBy: options?.cancelledBy?.role || 'admin',
+        cancelledByName: options?.cancelledBy?.name || 'Clinic System',
+      }),
+    });
+  } catch (e) {
+    console.warn('Notice updating appointment on /api/appointments:', e);
   }
 
-  // 4. Alert Doctors and Patients if appointment was cancelled (in-app and via verified email)
+  // 4. Alert Doctors and Patients on cancellation or completion
   let emailReceipts: {
     patientReceipt?: CancellationEmailReceipt;
     doctorReceipt?: CancellationEmailReceipt;
@@ -523,6 +580,12 @@ export async function updateAppointmentStatus(
       };
     } catch (e) {
       console.warn('Cancellation notification error:', e);
+    }
+  } else if (newStatus === 'completed') {
+    try {
+      await notifyAppointmentCompleted(updatedApt);
+    } catch (e) {
+      console.warn('Completion notification error:', e);
     }
   }
 
@@ -566,11 +629,11 @@ export async function addDoctor(doctorData: {
   bio: string;
   opdRoom?: string;
 }): Promise<{ success: boolean; doctor?: Doctor; error?: string }> {
-  const doctors = await getDoctors();
   const newId = 'doc-' + Date.now();
 
   const newDoctor: Doctor = {
     id: newId,
+    profile_id: newId,
     profile: {
       id: newId,
       full_name: doctorData.fullName,
@@ -578,18 +641,46 @@ export async function addDoctor(doctorData: {
       role: 'doctor',
       phone: doctorData.phone || '',
     },
-    specialization: doctorData.specialization,
-    experience: doctorData.experience,
-    consultation_fee: doctorData.consultationFee,
-    bio: doctorData.bio,
-    available_days: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday'],
-    opd_room: doctorData.opdRoom || 'OPD General Room',
+    specialization: doctorData.specialization || 'General Physician',
+    experience: Number(doctorData.experience) || 5,
+    consultation_fee: Number(doctorData.consultationFee) || 600,
+    bio: doctorData.bio || `Consultant ${doctorData.specialization} at Kathmandu Clinic.`,
+    available_days: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'],
+    opd_room: doctorData.opdRoom || 'OPD Room 101',
   };
 
-  const updatedDoctors = [...doctors, newDoctor];
+  // 1. Send to MySQL backend
+  try {
+    await fetch('/api/doctors', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: doctorData.fullName,
+        email: doctorData.email,
+        phone: doctorData.phone,
+        specialization: newDoctor.specialization,
+        experience: newDoctor.experience,
+        consultationFee: newDoctor.consultation_fee,
+        bio: newDoctor.bio,
+        opdRoom: newDoctor.opd_room,
+        availableDays: newDoctor.available_days,
+      }),
+    });
+  } catch (err) {
+    console.warn('Backend API /api/doctors notice:', err);
+  }
+
+  // 2. Save in localStorage
+  const doctors = await getDoctors();
+  const existingIdx = doctors.findIndex((d) => d.id === newId || d.profile?.email === doctorData.email);
+  let updatedDoctors: Doctor[];
+  if (existingIdx >= 0) {
+    updatedDoctors = [...doctors];
+    updatedDoctors[existingIdx] = newDoctor;
+  } else {
+    updatedDoctors = [...doctors, newDoctor];
+  }
   localStorage.setItem(LOCAL_STORAGE_DOCTORS_KEY, JSON.stringify(updatedDoctors));
 
   return { success: true, doctor: newDoctor };
 }
-
-

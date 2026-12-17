@@ -11,9 +11,10 @@
 // 1. User Roles available in ClinicBook
 export type UserRole = 'patient' | 'doctor' | 'admin';
 
-// 2. Profile Table Model (matches Supabase 'profiles' table)
+// 2. Profile Table Model (matches MySQL 'profiles' table)
 export interface UserProfile {
-  id: string;             // Unique ID (UUID) linked to Supabase Auth user id
+
+  id: string;             // Unique ID linked to MySQL users/profiles table
   full_name: string;      // User's full name (e.g. "Dr. Ramesh Adhikari" or "Sita Sharma")
   email: string;          // User's email address
   role: UserRole;         // 'patient' | 'doctor' | 'admin'
@@ -21,10 +22,10 @@ export interface UserProfile {
   created_at?: string;    // Timestamp when user registered
 }
 
-// 3. Doctor Table Model (matches Supabase 'doctors' table)
+// 3. Doctor Table Model (matches MySQL 'doctors' table)
 export interface Doctor {
   id: string;                 // FK pointing to profiles.id
-  profile_id?: string;        // Profile ID reference in Supabase
+  profile_id?: string;        // Profile ID reference in MySQL
   profile?: UserProfile;      // Joined profile information (name, email)
   specialization: string;     // e.g. "Cardiologist", "General Physician", "Pediatrician", "Orthopedic"
   experience: number;         // Years of clinical experience
@@ -37,7 +38,8 @@ export interface Doctor {
 // 4. Appointment Statuses
 export type AppointmentStatus = 'pending' | 'confirmed' | 'completed' | 'cancelled';
 
-// 5. Appointment Table Model (matches Supabase 'appointments' table)
+// 5. Appointment Table Model (matches MySQL 'appointments' table)
+
 export interface Appointment {
   id: string;                 // Unique UUID for the appointment
   patient_id: string;         // FK pointing to profiles.id (the patient)
@@ -59,6 +61,7 @@ export interface Appointment {
 export interface AppNotification {
   id: string;
   recipient_id: string;        // User ID or Doctor ID, or 'all'
+  recipient_email?: string;    // Recipient email for cross-ID matching (demo + newly registered users)
   recipient_role?: UserRole;   // 'patient' | 'doctor' | 'admin'
   title: string;               // e.g. "Appointment Cancelled"
   message: string;             // Detailed explanation

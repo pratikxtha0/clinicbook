@@ -108,7 +108,7 @@ export const PatientDashboard: React.FC = () => {
       setDoctors(docList);
 
       if (profile?.id) {
-        const apts = await getAppointmentsByPatient(profile.id);
+        const apts = await getAppointmentsByPatient(profile.id, profile.email);
         setMyAppointments(apts);
       }
     } catch (err) {

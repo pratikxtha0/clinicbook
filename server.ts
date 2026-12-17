@@ -2,152 +2,198 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import mysql from 'mysql2/promise';
-import dotenv from 'dotenv';
-
-// Load settings from your .env file
-dotenv.config();
+import { initMySQL } from './src/server/db.js';
+import { router as apiRouter } from './src/server/api.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const app = express();
-const PORT = process.env.PORT || 3000;
+async function startServer() {
+  const app = express();
+  // Uses PORT from .env (e.g. 5000), or defaults to 3000
+  const PORT = process.env.PORT || 5000;
 
-app.use(express.json());
+  app.use(express.json());
 
-// 1. Connect to your local MySQL database
-export const db = mysql.createPool({
-  host: process.env.MYSQL_HOST || 'localhost',
-  port: Number(process.env.MYSQL_PORT) || 3306,
-  user: process.env.MYSQL_USER || 'root',
-  password: process.env.MYSQL_PASSWORD || '',
-  database: process.env.MYSQL_DATABASE || 'clinicbook_db',
-  waitForConnections: true,
-  connectionLimit: 10,
-});
-
-// Test connection on startup
-db.getConnection()
-  .then((conn) => {
-    console.log('✅ Connected to local MySQL (clinicbook_db) successfully!');
-    conn.release();
-  })
-  .catch((err) => {
-    console.error('❌ Could not connect to MySQL. Check password or start MySQL:', err.message);
+  // Enable CORS so client running on http://localhost:3000 can communicate with backend on http://localhost:5000
+  app.use((req, res, next) => {
+    res.header('Access-Control-Allow-Origin', '*');
+    res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
+    if (req.method === 'OPTIONS') {
+      return res.sendStatus(200);
+    }
+    next();
   });
 
-// 2. API Route: Get all doctors
-app.get('/api/doctors', async (_req, res) => {
+  // Attempt to connect to local MySQL (phpMyAdmin)
   try {
-    const [rows] = await db.query('SELECT * FROM doctors');
-    res.json(rows);
+    await initMySQL();
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.warn('⚠️ Notice: Could not connect to MySQL server:', err.message || err);
+    console.warn('ℹ️ Running in resilient fallback mode (Local Storage).');
   }
-});
 
-// 3. API Route: Get all appointments
-app.get('/api/appointments', async (_req, res) => {
-  try {
-    const [rows] = await db.query(`
-      SELECT a.*, d.specialization, d.opd_room, d.consultation_fee, p.full_name as patient_name
-      FROM appointments a
-      LEFT JOIN doctors d ON a.doctor_id = d.id
-      LEFT JOIN profiles p ON a.patient_id = p.id
-      ORDER BY a.appointment_date DESC
-    `);
-    res.json(rows);
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
+  // Health check endpoint
+  app.get('/api/health', (_req, res) => {
+    res.json({ status: 'ok', service: 'ClinicBook', time: new Date().toISOString() });
+  });
 
-// 4. API Route: Book an appointment
-app.post('/api/appointments', async (req, res) => {
-  const { id, patient_id, doctor_id, appointment_date, slot_time, symptoms } = req.body;
-  try {
-    const appointmentId = id || `apt-${Date.now()}`;
-    await db.query(
-      `INSERT INTO appointments (id, patient_id, doctor_id, appointment_date, slot_time, symptoms, status)
-       VALUES (?, ?, ?, ?, ?, ?, 'confirmed')`,
-      [appointmentId, patient_id || 'usr-pat-01', doctor_id, appointment_date, slot_time, symptoms || '']
-    );
-    res.status(201).json({ success: true, id: appointmentId });
-  } catch (err: any) {
-    if (err.code === 'ER_DUP_ENTRY') {
-      return res.status(409).json({ error: 'This time slot is already booked for this doctor.' });
+  // Mount MySQL backend routes (/api/doctors, /api/appointments, /api/profiles, /api/status)
+  app.use('/api', apiRouter);
+
+  // Diagnostic test endpoint: Visit http://localhost:5000/api/test-email?to=your_email@gmail.com
+  app.get('/api/test-email', async (req, res) => {
+    const toEmail = (req.query.to as string) || 'pratikxtha10@gmail.com';
+    const resendApiKey = process.env.RESEND_API_KEY;
+
+    if (!resendApiKey) {
+      return res.status(400).json({
+        success: false,
+        error: 'RESEND_API_KEY is NOT detected in process.env.',
+        hint: '1. Create a file named .env in the project root. 2. Add: RESEND_API_KEY=re_... 3. Restart server with npm run dev.',
+        envDetected: false,
+      });
     }
-    res.status(500).json({ error: err.message });
-  }
-});
 
-// 5. API Route: Cancel or update an appointment
-app.patch('/api/appointments/:id/status', async (req, res) => {
-  const { status } = req.body;
-  try {
-    await db.query('UPDATE appointments SET status = ? WHERE id = ?', [status, req.params.id]);
-    res.json({ success: true });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
+    try {
+      const response = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${resendApiKey}`,
+        },
+        body: JSON.stringify({
+          from: 'onboarding@resend.dev',
+          to: [toEmail],
+          subject: 'ClinicBook Test Email',
+          html: '<h2>ClinicBook Email Test</h2><p>Your Resend email configuration is working perfectly!</p>',
+        }),
+      });
 
-// Serve frontend files (Vite build)
-const distPath = path.resolve(__dirname, 'dist');
-app.use(express.static(distPath));
+      const data = await response.json();
+      return res.status(response.status).json({
+        success: response.ok,
+        httpStatus: response.status,
+        resendResponse: data,
+        apiKeyPrefix: resendApiKey.slice(0, 6) + '...',
+        recipient: toEmail,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
 
-// Web page route fallback
-app.get('*', (_req, res) => {
-  res.sendFile(path.resolve(distPath, 'index.html'));
-});
+  // Resend Email verification API endpoint
+  app.post('/api/send-verification-email', async (req, res) => {
+    const { email, code, fullName } = req.body || {};
+    if (!email || !code) {
+      return res.status(400).json({ error: 'Missing email or verification code' });
+    }
 
-// Start the server
-app.listen(Number(PORT), '0.0.0.0', () => {
-  console.log(`🚀 ClinicBook is running at http://localhost:${PORT}`);
-});
-// In server.ts (backend):
-app.get('/api/doctors', async (req, res) => {
-  const [rows] = await db.query('SELECT * FROM doctors');
-  res.json(rows);
-});
-app.post('/api/send-verification-email', async (req, res) => 
-{
-  const { email, code, fullName } = req.body || {};
-  const resendApiKey = process.env.RESEND_API_KEY;
+    const resendApiKey = process.env.RESEND_API_KEY;
+    console.log(`📨 [Email Service] Dispatch requested for: ${email}`);
 
-  console.log('Sending email to:', email);
-  console.log('API Key detected:', Boolean(resendApiKey));
+    if (!resendApiKey) {
+      console.warn('⚠️ [Email Service] RESEND_API_KEY is not set in your .env file!');
+      console.warn('ℹ️ To send real emails, create a .env file with: RESEND_API_KEY=re_...');
+      return res.status(200).json({
+        success: false,
+        warning: 'RESEND_API_KEY not configured in .env.',
+      });
+    }
 
-  if (!resendApiKey) {
-    return res.status(400).json({ error: 'RESEND_API_KEY is missing from .env' });
-  }
+    try {
+      const response = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${resendApiKey}`,
+        },
+        body: JSON.stringify({
+          from: 'onboarding@resend.dev',
+          to: [email],
+          subject: `Your ClinicBook Verification Code: ${code}`,
+          html: `
+            <div style="font-family: Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 16px; background-color: #ffffff;">
+              <div style="text-align: center; margin-bottom: 20px;">
+                <h1 style="color: #2563eb; margin: 0; font-size: 22px;">ClinicBook Nepal</h1>
+                <p style="color: #64748b; font-size: 13px; margin-top: 4px;">Smart Polyclinic & OPD Appointment System</p>
+              </div>
+              <p style="font-size: 15px; color: #1e293b;">Hello ${fullName || 'User'},</p>
+              <p style="font-size: 14px; color: #475569; line-height: 1.5;">
+                Thank you for registering with ClinicBook Nepal.
+              </p>
+            </div>
+          `,
+        }),
+      });
 
-  try {
-    const response = await fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${resendApiKey}`,
-      },
-      body: JSON.stringify({
-        from: 'onboarding@resend.dev',
-        to: [email],
-        subject: `Your Verification Code: ${code}`,
-        html: `<p>Hello ${fullName || 'User'},</p><p>Your code is: <strong>${code}</strong></p>`,
-      }),
+      const data = await response.json();
+      if (!response.ok) {
+        console.error(`❌ [Email Service] Resend rejected email (HTTP ${response.status}):`, data);
+        return res.status(response.status).json({
+          success: false,
+          error: data.message || 'Resend rejected the request',
+        });
+      }
+
+      console.log(`✅ [Email Service] Real email dispatched via Resend! ID: ${data.id}`);
+      return res.status(200).json({ success: true, id: data.id });
+    } catch (err: any) {
+      console.error('❌ [Email Service] Network/Fetch Error:', err);
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  const isProduction = process.env.NODE_ENV === 'production';
+  const distPath = path.resolve(__dirname, 'dist');
+
+  // Mount Vite middleware in development so React runs live without needing a manual build
+  if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
     });
+    app.use(vite.middlewares);
 
-    const data = await response.json();
-    console.log('Resend Response:', data);
-
-    if (!response.ok) {
-      return res.status(response.status).json({ error: data.message });
-    }
-
-    return res.json({ success: true, id: data.id });
-  } catch (err: any) {
-    console.error('Fetch error:', err);
-    return res.status(500).json({ error: err.message });
+    // Serve index.html transformed by Vite for all frontend routes (fixes "Cannot GET /")
+    app.use('*', async (req, res, next) => {
+      const url = req.originalUrl;
+      if (url.startsWith('/api')) {
+        return next();
+      }
+      try {
+        const fs = await import('fs');
+        let template = fs.readFileSync(path.resolve(__dirname, 'index.html'), 'utf-8');
+        template = await vite.transformIndexHtml(url, template);
+        res.status(200).set({ 'Content-Type': 'text/html' }).end(template);
+      } catch (e: any) {
+        if (vite) {
+          vite.ssrFixStacktrace(e);
+        }
+        next(e);
+      }
+    });
+  } else {
+    // In production, serve the compiled static build
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.resolve(distPath, 'index.html'));
+    });
   }
+
+  app.listen(Number(PORT), '0.0.0.0', () => {
+    console.log(`🚀 ClinicBook server listening on http://localhost:${PORT}`);
+    if (process.env.RESEND_API_KEY) {
+      console.log('📧 Resend Email Service: ACTIVE (API Key detected in .env)');
+    } else {
+      console.log('⚠️ Resend Email Service: INACTIVE (Missing RESEND_API_KEY in .env file)');
+    }
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
 });

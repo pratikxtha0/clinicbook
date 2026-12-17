@@ -59,8 +59,8 @@ export const NotificationBell: React.FC = () => {
     if (!profile) return;
     try {
       const [list, count] = await Promise.all([
-        getNotifications(profile.id, profile.role),
-        getUnreadCount(profile.id, profile.role),
+        getNotifications(profile.id, profile.role, profile.email),
+        getUnreadCount(profile.id, profile.role, profile.email),
       ]);
       setNotifications(list);
       setUnreadCount(count);
@@ -77,10 +77,15 @@ export const NotificationBell: React.FC = () => {
     };
 
     window.addEventListener('clinicbook_notifications_updated', handleUpdate);
+    window.addEventListener('focus', handleUpdate);
+    const intervalId = window.setInterval(handleUpdate, 15000);
+
     return () => {
       window.removeEventListener('clinicbook_notifications_updated', handleUpdate);
+      window.removeEventListener('focus', handleUpdate);
+      window.clearInterval(intervalId);
     };
-  }, [profile?.id, profile?.role]);
+  }, [profile?.id, profile?.role, profile?.email]);
 
   // Click outside to close
   useEffect(() => {
@@ -99,7 +104,7 @@ export const NotificationBell: React.FC = () => {
 
   const handleMarkAllRead = async () => {
     if (!profile) return;
-    await markAllAsRead(profile.id, profile.role);
+    await markAllAsRead(profile.id, profile.role, profile.email);
     await refreshNotifications();
   };
 
@@ -118,7 +123,7 @@ export const NotificationBell: React.FC = () => {
 
   const handleClearAll = async () => {
     if (!profile) return;
-    await clearAllNotifications(profile.id, profile.role);
+    await clearAllNotifications(profile.id, profile.role, profile.email);
     await refreshNotifications();
   };
 
@@ -154,7 +159,11 @@ export const NotificationBell: React.FC = () => {
       <button
         type="button"
         id="btn-notification-bell"
-        onClick={() => setIsOpen(!isOpen)}
+        onClick={() => {
+          const next = !isOpen;
+          setIsOpen(next);
+          if (next) refreshNotifications();
+        }}
         className="relative p-2 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors border border-slate-200"
         title="Notifications & Alerts"
         aria-label="Notifications"

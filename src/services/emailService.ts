@@ -6,14 +6,14 @@
  * of both the Patient and the Doctor.
  * 
  * Features:
- * 1. Resolves verified email addresses for patient and doctor from active profiles or Supabase.
+ * 1. Resolves verified email addresses for patient and doctor from active profiles or database records.
+
  * 2. Generates professional, hospital-branded HTML and plain-text cancellation notices.
  * 3. Records delivery receipts with timestamps and tracking IDs in storage.
  * 4. Provides query helpers and live event notifications for UI synchronization.
  */
 
 import { Appointment, CancellationEmailReceipt, UserRole } from '../types';
-import { supabase, isSupabaseConfigured } from './supabaseClient';
 import { INITIAL_DOCTORS } from '../data/mockData';
 
 const STORAGE_KEY_SENT_EMAILS = 'clinicbook_sent_cancellation_emails_v1';
@@ -79,36 +79,20 @@ async function resolveVerifiedEmails(appointment: Appointment): Promise<{
   let patientName = appointment.patient?.full_name || 'Valued Patient';
   let patientEmail = appointment.patient?.email || '';
 
-  // Check Supabase profiles if email missing
-  if (!patientEmail && isSupabaseConfigured && supabase && appointment.patient_id) {
-    try {
-      const { data } = await supabase
-        .from('profiles')
-        .select('full_name, email')
-        .eq('id', appointment.patient_id)
-        .maybeSingle();
-
-      if (data?.email) {
-        patientEmail = data.email;
-        if (data.full_name) patientName = data.full_name;
-      }
-    } catch (e) {
-      // ignore
-    }
-  }
 
   // Check local profile / session storage
   if (!patientEmail && typeof window !== 'undefined') {
     try {
-      const stored = localStorage.getItem('clinicbook_session');
+      const stored = localStorage.getItem('clinicbook_user_profile') || localStorage.getItem('clinicbook_session');
       if (stored) {
         const parsed = JSON.parse(stored);
-        if (parsed?.profile?.role === 'patient' && parsed?.profile?.email) {
-          patientEmail = parsed.profile.email;
-          if (parsed.profile.full_name) patientName = parsed.profile.full_name;
+        const prof = parsed?.profile || parsed;
+        if (prof?.role === 'patient' && prof?.email) {
+          patientEmail = prof.email;
+          if (prof.full_name) patientName = prof.full_name;
         }
       }
-    } catch (e) {
+    } catch {
       // ignore
     }
   }
@@ -124,37 +108,30 @@ async function resolveVerifiedEmails(appointment: Appointment): Promise<{
   let specialization = appointment.doctor?.specialization || 'General Physician';
   let opdRoom = appointment.doctor?.opd_room || 'OPD Room 102';
 
-  // Check mock doctors if seed doctor ID
-  const seedDoctor = INITIAL_DOCTORS.find((d) => d.id === appointment.doctor_id);
-  if (seedDoctor) {
-    if (!doctorEmail && seedDoctor.profile?.email) doctorEmail = seedDoctor.profile.email;
-    if (seedDoctor.profile?.full_name) doctorName = seedDoctor.profile.full_name;
-    if (seedDoctor.specialization) specialization = seedDoctor.specialization;
-    if (seedDoctor.opd_room) opdRoom = seedDoctor.opd_room;
-  }
-
-  // Check Supabase if doctor email missing
-  if (!doctorEmail && isSupabaseConfigured && supabase && appointment.doctor_id) {
+  // Check cached/newly registered doctors + mock doctors
+  let cachedDoctors = INITIAL_DOCTORS;
+  if (typeof window !== 'undefined') {
     try {
-      const { data: docData } = await supabase
-        .from('doctors')
-        .select(`
-          specialization,
-          opd_room,
-          profile:profiles ( full_name, email )
-        `)
-        .eq('id', appointment.doctor_id)
-        .maybeSingle();
-
-      if (docData) {
-        if ((docData as any).profile?.email) doctorEmail = (docData as any).profile.email;
-        if ((docData as any).profile?.full_name) doctorName = (docData as any).profile.full_name;
-        if (docData.specialization) specialization = docData.specialization;
-        if (docData.opd_room) opdRoom = docData.opd_room;
+      const docsRaw = localStorage.getItem('clinicbook_doctors_v1');
+      if (docsRaw) {
+        const parsedDocs = JSON.parse(docsRaw);
+        if (Array.isArray(parsedDocs) && parsedDocs.length > 0) {
+          cachedDoctors = parsedDocs;
+        }
       }
-    } catch (e) {
+    } catch {
       // ignore
     }
+  }
+
+  const matchedDoctor = cachedDoctors.find(
+    (d) => d.id === appointment.doctor_id || d.profile_id === appointment.doctor_id
+  );
+  if (matchedDoctor) {
+    if (!doctorEmail && matchedDoctor.profile?.email) doctorEmail = matchedDoctor.profile.email;
+    if (matchedDoctor.profile?.full_name) doctorName = matchedDoctor.profile.full_name;
+    if (matchedDoctor.specialization) specialization = matchedDoctor.specialization;
+    if (matchedDoctor.opd_room) opdRoom = matchedDoctor.opd_room;
   }
 
   if (!doctorEmail) {
@@ -622,31 +599,6 @@ export async function sendAppointmentCancellationEmails(
     saveEmailReceipt(patientReceipt);
     saveEmailReceipt(doctorReceipt);
 
-    // 5. Try recording in Supabase email_logs if table exists
-    if (isSupabaseConfigured && supabase) {
-      try {
-        await supabase.from('email_notifications').insert([
-          {
-            appointment_id: appointment.id,
-            recipient_email: patientEmail,
-            recipient_role: 'patient',
-            subject: patientReceipt.subject,
-            body: patientReceipt.plain_text,
-            status: 'delivered',
-          },
-          {
-            appointment_id: appointment.id,
-            recipient_email: doctorEmail,
-            recipient_role: 'doctor',
-            subject: doctorReceipt.subject,
-            body: doctorReceipt.plain_text,
-            status: 'delivered',
-          },
-        ]);
-      } catch (e) {
-        // Table might not exist yet; safe fallback to storage receipts
-      }
-    }
 
     console.log(
       `[ClinicBook Email Service] Cancellation notifications delivered to verified accounts: Patient (${patientEmail}) & Doctor (${doctorEmail})`

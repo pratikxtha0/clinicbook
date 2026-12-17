@@ -28,11 +28,12 @@ import {
   Info,
   Copy,
   Check,
-  Code2
+  Code2,
+  Eye,
+  EyeOff
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { UserRole } from '../types';
-import { EmailVerificationView } from '../components/EmailVerificationView';
 
 export const Login: React.FC = () => {
   const { signIn, signUp, demoLogin, profile } = useAuth();
@@ -41,16 +42,14 @@ export const Login: React.FC = () => {
 
   // Mode: 'login' | 'register'
   const [isRegistering, setIsRegistering] = useState<boolean>(false);
-  // View mode including email verification
-  const [viewMode, setViewMode] = useState<'form' | 'verify'>('form');
-  const [verificationEmail, setVerificationEmail] = useState<string>('');
-  const [verificationRole, setVerificationRole] = useState<UserRole>('patient');
-  const [verificationBackupCode, setVerificationBackupCode] = useState<string | undefined>(undefined);
-  const [isEmailUnverifiedWarning, setIsEmailUnverifiedWarning] = useState<boolean>(false);
+
 
   // Form input states
   const [email, setEmail] = useState<string>('');
   const [password, setPassword] = useState<string>('');
+  const [confirmPassword, setConfirmPassword] = useState<string>('');
+  const [showPassword, setShowPassword] = useState<boolean>(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState<boolean>(false);
   const [fullName, setFullName] = useState<string>('');
   const [phone, setPhone] = useState<string>('');
   const [selectedRole, setSelectedRole] = useState<UserRole>('patient');
@@ -66,90 +65,7 @@ export const Login: React.FC = () => {
   // UI status states
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [isDbTriggerError, setIsDbTriggerError] = useState<boolean>(false);
-  const [copiedSql, setCopiedSql] = useState<boolean>(false);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
-
-  const FIX_TRIGGER_SQL = `-- 1-Click Fix for Supabase Profile & Doctor Trigger:
-CREATE OR REPLACE FUNCTION public.handle_new_user() 
-RETURNS TRIGGER 
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public, auth, pg_temp
-AS $$
-DECLARE
-  assigned_role public.user_role;
-  raw_role_text TEXT;
-BEGIN
-  raw_role_text := LOWER(COALESCE(NEW.raw_user_meta_data->>'role', 'patient'));
-  IF raw_role_text = 'doctor' THEN
-    assigned_role := 'doctor'::public.user_role;
-  ELSIF raw_role_text = 'admin' THEN
-    assigned_role := 'admin'::public.user_role;
-  ELSE
-    assigned_role := 'patient'::public.user_role;
-  END IF;
-
-  BEGIN
-    INSERT INTO public.profiles (id, full_name, email, role, phone)
-    VALUES (
-      NEW.id,
-      COALESCE(NULLIF(NEW.raw_user_meta_data->>'full_name', ''), split_part(COALESCE(NEW.email, 'User'), '@', 1)),
-      COALESCE(NEW.email, ''),
-      assigned_role,
-      COALESCE(NEW.raw_user_meta_data->>'phone', '')
-    )
-    ON CONFLICT (id) DO UPDATE SET
-      full_name = EXCLUDED.full_name,
-      role = EXCLUDED.role,
-      phone = EXCLUDED.phone;
-  EXCEPTION WHEN OTHERS THEN
-    RAISE WARNING 'handle_new_user profile notice: %', SQLERRM;
-  END;
-
-  IF assigned_role = 'doctor' THEN
-    BEGIN
-      INSERT INTO public.doctors (id, profile_id, specialization, experience, consultation_fee, bio, opd_room)
-      VALUES (
-        NEW.id::text,
-        NEW.id,
-        COALESCE(NULLIF(NEW.raw_user_meta_data->>'specialization', ''), 'General Physician'),
-        COALESCE((NEW.raw_user_meta_data->>'experience')::integer, 5),
-        COALESCE((NEW.raw_user_meta_data->>'consultation_fee')::numeric, 600),
-        COALESCE(NULLIF(NEW.raw_user_meta_data->>'bio', ''), 'Consultant Doctor at ClinicBook Nepal.'),
-        COALESCE(NULLIF(NEW.raw_user_meta_data->>'opd_room', ''), 'OPD Room 106')
-      )
-      ON CONFLICT (id) DO UPDATE SET
-        profile_id = EXCLUDED.profile_id,
-        specialization = EXCLUDED.specialization,
-        experience = EXCLUDED.experience,
-        consultation_fee = EXCLUDED.consultation_fee,
-        bio = EXCLUDED.bio,
-        opd_room = EXCLUDED.opd_room;
-    EXCEPTION WHEN OTHERS THEN
-      RAISE WARNING 'handle_new_user doctor notice: %', SQLERRM;
-    END;
-  END IF;
-
-  RETURN NEW;
-END;
-$$;
-
-GRANT USAGE ON SCHEMA public TO postgres, anon, authenticated, service_role, supabase_auth_admin;
-GRANT ALL ON TABLE public.profiles TO postgres, anon, authenticated, service_role, supabase_auth_admin;
-GRANT ALL ON TABLE public.doctors TO postgres, anon, authenticated, service_role, supabase_auth_admin;
-GRANT EXECUTE ON FUNCTION public.handle_new_user() TO postgres, anon, authenticated, service_role, supabase_auth_admin;
-
-DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
-CREATE TRIGGER on_auth_user_created
-  AFTER INSERT ON auth.users
-  FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();`;
-
-  const copyFixSql = () => {
-    navigator.clipboard.writeText(FIX_TRIGGER_SQL);
-    setCopiedSql(true);
-    setTimeout(() => setCopiedSql(false), 3000);
-  };
 
   /**
    * Helper function: Redirects user to their appropriate role-based dashboard
@@ -170,7 +86,6 @@ CREATE TRIGGER on_auth_user_created
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
-    setIsDbTriggerError(false);
     setSuccessMessage(null);
 
     // Basic Form Validation
@@ -186,6 +101,11 @@ CREATE TRIGGER on_auth_user_created
 
     if (password.length < 6) {
       setErrorMessage('Password must be at least 6 characters long.');
+      return;
+    }
+
+    if (isRegistering && password !== confirmPassword) {
+      setErrorMessage('Passwords do not match. Please check both password boxes.');
       return;
     }
 
@@ -220,27 +140,21 @@ CREATE TRIGGER on_auth_user_created
         );
         if (!result.success) {
           setErrorMessage(result.error || 'Failed to create account.');
-          setIsDbTriggerError(Boolean(result.isDatabaseTriggerError));
           setIsLoading(false);
           return;
         }
 
-        // Seamless transition to Email Verification
-        setVerificationEmail(email.trim().toLowerCase());
-        setVerificationRole(selectedRole);
-        setVerificationBackupCode(result.simulatedVerificationCode);
-        setViewMode('verify');
+        // Seamless transition straight to Dashboard (No email verification needed)
+        setSuccessMessage('Account created successfully! Logging you in...');
+        setTimeout(() => {
+          redirectToRoleDashboard(result.profile?.role || selectedRole);
+        }, 800);
         setIsLoading(false);
         return;
       } else {
         // Sign In Flow
         const result = await signIn(email, password);
         if (!result.success) {
-          if (result.isEmailNotConfirmed) {
-            setIsEmailUnverifiedWarning(true);
-            setVerificationEmail(email.trim().toLowerCase());
-            setVerificationRole(selectedRole);
-          }
           setErrorMessage(result.error || 'Invalid credentials. Please check your email and password.');
           setIsLoading(false);
           return;
@@ -248,15 +162,12 @@ CREATE TRIGGER on_auth_user_created
 
         setSuccessMessage('Signed in successfully! Loading your dashboard...');
         setTimeout(() => {
-          // If the signed-in profile exists, route to their role dashboard
-          if (profile?.role) {
-            redirectToRoleDashboard(profile.role);
-          } else {
-            // Determine role by email pattern or default to patient
-            const role = email.includes('doctor') ? 'doctor' : email.includes('admin') ? 'admin' : 'patient';
-            redirectToRoleDashboard(role);
-          }
-        }, 1000);
+          const resolvedRole: UserRole =
+            result.profile?.role ||
+            profile?.role ||
+            (email.includes('doctor') ? 'doctor' : email.includes('admin') ? 'admin' : 'patient');
+          redirectToRoleDashboard(resolvedRole);
+        }, 800);
       }
     } catch (err: any) {
       setErrorMessage(err.message || 'An unexpected error occurred.');
@@ -283,33 +194,7 @@ CREATE TRIGGER on_auth_user_created
         {/* LEFT COLUMN: Main Login & Register Form Card */}
         <div className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 shadow-sm p-6 sm:p-8 space-y-6">
           
-          {viewMode === 'verify' ? (
-            <EmailVerificationView
-              email={verificationEmail || email}
-              role={verificationRole}
-              fullName={fullName}
-              backupCode={verificationBackupCode}
-              onVerified={() => {
-                setSuccessMessage('Email verified successfully! Welcome to ClinicBook Nepal.');
-                setTimeout(() => {
-                  redirectToRoleDashboard(verificationRole);
-                }, 800);
-              }}
-              onBackToRegister={() => {
-                setViewMode('form');
-                setIsRegistering(true);
-                setErrorMessage(null);
-              }}
-              onSwitchToSignIn={() => {
-                setViewMode('form');
-                setIsRegistering(false);
-                setErrorMessage(null);
-                setIsEmailUnverifiedWarning(false);
-              }}
-            />
-          ) : (
-            <>
-              {/* Header & Toggle */}
+          {/* Header & Toggle */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-100 pb-5">
                 <div>
                   <h1 className="text-2xl font-bold text-slate-900 tracking-tight">
@@ -330,7 +215,7 @@ CREATE TRIGGER on_auth_user_created
                     onClick={() => {
                       setIsRegistering(false);
                       setErrorMessage(null);
-                      setIsEmailUnverifiedWarning(false);
+                      setConfirmPassword('');
                     }}
                     className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
                       !isRegistering
@@ -346,7 +231,7 @@ CREATE TRIGGER on_auth_user_created
                     onClick={() => {
                       setIsRegistering(true);
                       setErrorMessage(null);
-                      setIsEmailUnverifiedWarning(false);
+                      setConfirmPassword('');
                     }}
                     className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
                       isRegistering
@@ -359,80 +244,20 @@ CREATE TRIGGER on_auth_user_created
                 </div>
               </div>
 
-              {/* Unverified Email Warning Banner */}
-              {isEmailUnverifiedWarning && (
-                <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-900">
-                  <div className="space-y-0.5">
-                    <span className="font-bold text-amber-950 flex items-center gap-1.5">
-                      <Mail className="w-4 h-4 text-amber-700" />
-                      Email Verification Pending
-                    </span>
-                    <p className="text-amber-800">
-                      Your account requires email confirmation before signing in.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    id="btn-verify-now-from-signin"
-                    onClick={() => {
-                      setVerificationEmail(email.trim().toLowerCase());
-                      setVerificationRole(selectedRole);
-                      setViewMode('verify');
-                      setErrorMessage(null);
-                    }}
-                    className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-bold shrink-0 transition-colors shadow-2xs text-center"
-                  >
-                    Verify Email Code
-                  </button>
-                </div>
-              )}
+
 
           {/* Alert Messages (Error / Success) */}
           {errorMessage && (
-            <div className="p-4 bg-rose-50 border border-rose-200 rounded-xl space-y-3 text-rose-900 text-xs">
+            <div className="p-4 bg-rose-50 border border-rose-200 rounded-xl space-y-2 text-rose-900 text-xs">
               <div className="flex items-start gap-2.5">
                 <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
                 <div className="space-y-1">
                   <span className="font-bold text-rose-900 text-sm">
-                    {isDbTriggerError ? 'Supabase Database Trigger Configuration Required' : 'Authentication Error'}
+                    Authentication Error
                   </span>
                   <p className="text-rose-800 leading-relaxed">{errorMessage}</p>
                 </div>
               </div>
-
-              {/* Actionable Solution Card for Supabase Database Error */}
-              {isDbTriggerError && (
-                <div className="mt-3 pt-3 border-t border-rose-200/70 space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-rose-950 flex items-center gap-1.5">
-                      <Code2 className="w-4 h-4 text-rose-700" />
-                      Quick Fix: Run this in Supabase SQL Editor
-                    </span>
-                    <button
-                      type="button"
-                      onClick={copyFixSql}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 bg-white hover:bg-rose-100 border border-rose-300 rounded-lg text-[11px] font-medium text-rose-800 transition-colors shadow-2xs"
-                    >
-                      {copiedSql ? (
-                        <>
-                          <Check className="w-3.5 h-3.5 text-emerald-600" />
-                          <span className="text-emerald-700">Copied to Clipboard!</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3.5 h-3.5 text-rose-600" />
-                          <span>Copy SQL Fix</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                  <ol className="list-decimal list-inside space-y-1 text-[11px] text-rose-800/90 pl-1">
-                    <li>Open your <a href="https://supabase.com/dashboard/project/aigndbzdpsqsmreujqyh/sql" target="_blank" rel="noreferrer" className="underline font-semibold hover:text-rose-950">Supabase SQL Editor</a>.</li>
-                    <li>Click <strong>New Query</strong>, paste the copied SQL, and click <strong>Run</strong>.</li>
-                    <li>Then come back here and click Register again — it will succeed immediately!</li>
-                  </ol>
-                </div>
-              )}
             </div>
           )}
 
@@ -709,18 +534,108 @@ CREATE TRIGGER on_auth_user_created
                 Password <span className="text-rose-500">*</span>
               </label>
               <div className="relative">
+                <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
                 <input
-                  type="password"
+                  type={showPassword ? 'text' : 'password'}
                   id="input-password"
                   required
+                  autoComplete={isRegistering ? 'new-password' : 'current-password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Min 6 characters"
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                  className="w-full pl-10 pr-10 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
                 />
-                <Lock className="w-4 h-4 text-slate-400 absolute right-3.5 top-3" />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword(!showPassword)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-3 top-2.5 p-0.5 text-slate-400 hover:text-slate-600 transition-colors"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
               </div>
+
+              {/* Password Strength Meter (Register only) */}
+              {isRegistering && password.length > 0 && (() => {
+                let score = 0;
+                if (password.length >= 6) score++;
+                if (password.length >= 8) score++;
+                if (/[0-9]/.test(password)) score++;
+                if (/[A-Z]/.test(password) || /[^A-Za-z0-9]/.test(password)) score++;
+
+                const strength =
+                  score <= 1
+                    ? { label: 'Weak', color: 'bg-rose-500', text: 'text-rose-600', width: 'w-1/3' }
+                    : score <= 3
+                    ? { label: 'Medium', color: 'bg-amber-500', text: 'text-amber-600', width: 'w-2/3' }
+                    : { label: 'Strong', color: 'bg-emerald-500', text: 'text-emerald-600', width: 'w-full' };
+
+                return (
+                  <div className="mt-2 space-y-1">
+                    <div className="h-1.5 w-full bg-slate-100 rounded-full overflow-hidden">
+                      <div className={`h-full ${strength.color} ${strength.width} transition-all duration-300`} />
+                    </div>
+                    <div className="flex justify-between text-[11px]">
+                      <span className="text-slate-500">Use 8+ chars with numbers or symbols</span>
+                      <span className={`font-semibold ${strength.text}`}>{strength.label}</span>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
+
+            {/* Confirm Password (Register only) */}
+            {isRegistering && (
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Confirm Password <span className="text-rose-500">*</span>
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
+                  <input
+                    type={showConfirmPassword ? 'text' : 'password'}
+                    id="input-confirm-password"
+                    required
+                    autoComplete="new-password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Re-enter your password"
+                    className={`w-full pl-10 pr-10 py-2.5 rounded-xl border text-sm focus:outline-none focus:ring-2 ${
+                      confirmPassword.length > 0 && confirmPassword !== password
+                        ? 'border-rose-400 focus:ring-rose-500 focus:border-rose-500'
+                        : confirmPassword.length > 0 && confirmPassword === password
+                        ? 'border-emerald-400 focus:ring-emerald-500 focus:border-emerald-500'
+                        : 'border-slate-300 focus:ring-blue-500 focus:border-blue-500'
+                    }`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmPassword(!showConfirmPassword)}
+                    aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                    className="absolute right-3 top-2.5 p-0.5 text-slate-400 hover:text-slate-600 transition-colors"
+                  >
+                    {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                {confirmPassword.length > 0 && (
+                  <p
+                    className={`mt-1 text-[11px] font-medium flex items-center gap-1 ${
+                      confirmPassword === password ? 'text-emerald-600' : 'text-rose-600'
+                    }`}
+                  >
+                    {confirmPassword === password ? (
+                      <>
+                        <Check className="w-3.5 h-3.5" /> Passwords match
+                      </>
+                    ) : (
+                      <>
+                        <AlertCircle className="w-3.5 h-3.5" /> Passwords do not match
+                      </>
+                    )}
+                  </p>
+                )}
+              </div>
+            )}
 
             {/* Submit Button */}
             <button
@@ -751,8 +666,9 @@ CREATE TRIGGER on_auth_user_created
               onClick={() => {
                 setIsRegistering(!isRegistering);
                 setErrorMessage(null);
-                setIsEmailUnverifiedWarning(false);
+                setConfirmPassword('');
               }}
+
               className="text-xs text-blue-600 hover:text-blue-800 font-semibold"
             >
               {isRegistering
@@ -761,13 +677,12 @@ CREATE TRIGGER on_auth_user_created
             </button>
           </div>
 
-            </>
-          )}
 
         </div>
 
-        {/* RIGHT COLUMN: 1-Click Role Testing & Supabase Info */}
+        {/* RIGHT COLUMN: 1-Click Role Testing & System Info */}
         <div className="lg:col-span-5 space-y-6">
+
           
           {/* 1. Quick One-Click Demo Role Switcher */}
           <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 space-y-4">
